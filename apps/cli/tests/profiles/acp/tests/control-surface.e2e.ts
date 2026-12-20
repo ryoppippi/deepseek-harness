@@ -74,7 +74,10 @@ describe('standard ACP v1 control surface', () => {
       await expect(first.client.prompt({
         sessionId: created.sessionId,
         prompt: [{ type: 'text', text: 'exercise the attached server' }],
-      })).resolves.toEqual({ stopReason: 'end_turn' })
+      })).resolves.toEqual({
+        stopReason: 'end_turn',
+        usage: { inputTokens: 21, outputTokens: 10, totalTokens: 31 },
+      })
       expect(first.updates.map(update => update.sessionUpdate)).toEqual([
         'agent_thought_chunk',
         'usage_update',
@@ -109,7 +112,7 @@ describe('standard ACP v1 control surface', () => {
       })
       await toolFinished
       await second.client.cancel({ sessionId: created.sessionId })
-      await expect(prompt).resolves.toEqual({ stopReason: 'cancelled' })
+      await expect(prompt).resolves.toMatchObject({ stopReason: 'cancelled' })
       await second.client.closeSession({ sessionId: created.sessionId })
     } finally {
       await Promise.allSettled([first?.close(), second?.close()].filter((value): value is Promise<void> => value !== undefined))

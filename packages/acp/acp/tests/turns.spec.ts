@@ -197,7 +197,7 @@ describe('ACP prompt lifecycle', () => {
 
     stopFailing()
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'second' }] }))
-      .resolves.toEqual({ stopReason: 'end_turn' })
+      .resolves.toMatchObject({ stopReason: 'end_turn' })
     expect(messageText(harness)).toBe('first ransecond ran')
     expect(agent.session.snapshotEvents().flatMap(event =>
       event.type === 'user/message' ? [event.data.content] : [],
@@ -230,7 +230,7 @@ describe('ACP prompt lifecycle', () => {
 
     stopFailing()
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'next prompt' }] }))
-      .resolves.toEqual({ stopReason: 'end_turn' })
+      .resolves.toMatchObject({ stopReason: 'end_turn' })
     expect(agent.session.snapshotEvents().flatMap(event =>
       event.type === 'user/message' ? [event.data.content] : [],
     )).toEqual([
@@ -289,7 +289,7 @@ describe('ACP prompt lifecycle', () => {
     }, { prepend: true })
     const sessionId = await newSession(harness)
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] }))
-      .resolves.toEqual({ stopReason: 'end_turn' })
+      .resolves.toMatchObject({ stopReason: 'end_turn' })
   })
 
   it('correlates the owning prompt when a synchronous injection joins its first step', async () => {
@@ -348,7 +348,7 @@ describe('ACP prompt lifecycle', () => {
     const sessionId = await newSession(harness)
 
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'original' }] }))
-      .resolves.toEqual({ stopReason: 'end_turn' })
+      .resolves.toMatchObject({ stopReason: 'end_turn' })
   })
 
   it('frees the prompt slot when the agent rejects the send synchronously', async () => {
@@ -493,7 +493,7 @@ describe('ACP prompt lifecycle', () => {
     await agent.whenIdle()
     releaseValidation.resolve(undefined)
 
-    await expect(prompt).resolves.toEqual({ stopReason: 'end_turn' })
+    await expect(prompt).resolves.toMatchObject({ stopReason: 'end_turn' })
     // The mirrored transcript carries the returned work's answer, then the prompt's own.
     expect(messageText(harness)).toBe('unrelated answeranswer')
   })
@@ -600,7 +600,7 @@ describe('ACP prompt lifecycle', () => {
     const sessionId = await newSession(harness)
     await harness.client.cancel({ sessionId })
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] }))
-      .resolves.toEqual({ stopReason: 'end_turn' })
+      .resolves.toMatchObject({ stopReason: 'end_turn' })
     await vi.waitFor(() => { expect(messageText(harness!)).toBe('answer') })
   })
 
@@ -613,7 +613,7 @@ describe('ACP prompt lifecycle', () => {
     await expect(first).resolves.toEqual({ stopReason: 'cancelled' })
 
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'two' }] }))
-      .resolves.toEqual({ stopReason: 'end_turn' })
+      .resolves.toMatchObject({ stopReason: 'end_turn' })
     // 'partial' is the cancelled turn's finalized prefix update; 'next' proves
     // the second prompt settled independently of the aborted turn's late end.
     await vi.waitFor(() => { expect(messageText(harness!)).toBe('partialnext') })
@@ -656,7 +656,10 @@ describe('ACP prompt lifecycle', () => {
     parent.followup(createUserMessage({ content: [{ type: 'text', text: 'child result' }], source: { kind: 'test' } }))
     children.resolve(true)
     if (outcome === 'completed') {
-      await expect(prompt).resolves.toEqual({ stopReason: 'end_turn' })
+      await expect(prompt).resolves.toEqual({
+        stopReason: 'end_turn',
+        usage: { inputTokens: 10, outputTokens: 14, totalTokens: 24 },
+      })
       expect(messageText(harness)).toBe('waitingsummary')
     } else {
       await expect(prompt).rejects.toThrow('summary failed')
@@ -677,11 +680,17 @@ describe('ACP prompt lifecycle', () => {
     const first = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate' }] })
     await waiting.promise
     await harness.client.cancel({ sessionId })
-    await expect(first).resolves.toEqual({ stopReason: 'cancelled' })
+    await expect(first).resolves.toEqual({
+      stopReason: 'cancelled',
+      usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
+    })
     expect(drainDescendants).not.toHaveBeenCalled()
     children.resolve(true)
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'again' }] }))
-      .resolves.toEqual({ stopReason: 'end_turn' })
+      .resolves.toEqual({
+        stopReason: 'end_turn',
+        usage: { inputTokens: 5, outputTokens: 4, totalTokens: 9 },
+      })
     expect(messageText(harness)).toBe('waitingnext')
   })
 
@@ -730,12 +739,15 @@ describe('ACP prompt lifecycle', () => {
       await harness.client.cancel({ sessionId })
       await lateStarted.promise
       await setImmediate()
-      expect(result).toEqual({ stopReason: 'cancelled' })
+      expect(result).toEqual({
+        stopReason: 'cancelled',
+        usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
+      })
       expect(parent.status).toBe('running')
       releaseLate.resolve(undefined)
       await parent.whenIdle()
       await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate again' }] }))
-        .resolves.toEqual({ stopReason: 'end_turn' })
+        .resolves.toMatchObject({ stopReason: 'end_turn' })
       expect(delegated()).toBe(true)
       expect(messageText(harness)).toContain('later parent answer')
     } finally {
@@ -818,7 +830,9 @@ describe('ACP prompt lifecycle', () => {
       expect(result).toBeUndefined()
       expect(messageText(harness)).toBe('')
       releaseImage.resolve(undefined)
-      await vi.waitFor(() => { expect(result).toEqual({ stopReason: 'cancelled' }) })
+      await vi.waitFor(() => {
+        expect(result).toEqual({ stopReason: 'cancelled' })
+      })
       expect(parent.status).toBe('running')
       expect(harness.updates.filter(update => update.sessionUpdate === 'agent_message_chunk')).toEqual([
         expect.objectContaining({ content: { type: 'image', data: 'Bg==', mimeType: 'image/png' } }),
@@ -827,7 +841,7 @@ describe('ACP prompt lifecycle', () => {
       releaseLate.resolve(undefined)
       await parent.whenIdle()
       await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate again' }] }))
-        .resolves.toEqual({ stopReason: 'end_turn' })
+        .resolves.toMatchObject({ stopReason: 'end_turn' })
       expect(delegated()).toBe(true)
       expect(messageText(harness)).toContain('later parent answer')
     } finally {
@@ -893,7 +907,7 @@ describe('ACP prompt lifecycle', () => {
       releaseLate.resolve(undefined)
       await parent.whenIdle()
       await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate again' }] }))
-        .resolves.toEqual({ stopReason: 'end_turn' })
+        .resolves.toMatchObject({ stopReason: 'end_turn' })
       expect(delegated()).toBe(true)
       expect(messageText(harness)).toContain('later parent answer')
     } finally {
@@ -935,7 +949,7 @@ describe('ACP prompt lifecycle', () => {
     expect(settled).toBe(false)
     delivery.resolve(undefined)
     if (fail) await expect(prompt).rejects.toThrow('assistant output delivery failed')
-    else await expect(prompt).resolves.toEqual({ stopReason: 'end_turn' })
+    else await expect(prompt).resolves.toMatchObject({ stopReason: 'end_turn' })
     await observed
   })
 
@@ -987,10 +1001,10 @@ describe('ACP prompt lifecycle', () => {
       expect(result).toBeUndefined()
       expect(parent.status).toBe('running')
       releaseLate.resolve(undefined)
-      await expect(first).resolves.toEqual({ stopReason: 'end_turn' })
+      await expect(first).resolves.toMatchObject({ stopReason: 'end_turn' })
       expect(messageText(harness)).toContain('late autonomous answer')
       await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'delegate again' }] }))
-        .resolves.toEqual({ stopReason: 'end_turn' })
+        .resolves.toMatchObject({ stopReason: 'end_turn' })
       expect(delegated()).toBe(true)
     } finally {
       releaseImage.resolve(undefined)
@@ -1040,5 +1054,207 @@ describe('ACP prompt lifecycle', () => {
 
     await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] }))
       .rejects.toThrow(/turn failed: pre-step exploded/)
+  })
+
+  it('aggregates per-prompt ACP usage across tool steps, cache buckets, and retries without counting unrelated turns', async () => {
+    harness = await makeBridgeHarness({
+      script: [
+        [
+          { type: 'block-start', index: 0, blockType: 'text' },
+          { type: 'block-end', index: 0, block: { type: 'text', text: 'autonomous' } },
+          { type: 'usage', usage: { inputTokens: 999, outputTokens: 888 } },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ],
+        [
+          { type: 'usage', usage: { inputTokens: 40, outputTokens: 5, cacheReadTokens: 100, reasoningTokens: 2 } },
+          { type: 'finish', reason: { kind: 'error', failure: { message: 'transient', code: 'PROVIDER_ERROR' } } },
+        ],
+        [
+          ...toolCallResponse('echo-call', 'echo_tool', { value: 'hi' }).filter(
+            chunk => chunk.type !== 'usage' && chunk.type !== 'finish',
+          ),
+          {
+            type: 'usage',
+            usage: {
+              inputTokens: 50,
+              outputTokens: 20,
+              cacheReadTokens: 200,
+              cacheWriteTokens: 30,
+              reasoningTokens: 7,
+              totalTokens: 300,
+            },
+          },
+          { type: 'finish', reason: { kind: 'tool-calls' } },
+        ],
+        [
+          { type: 'block-start', index: 0, blockType: 'text' },
+          { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } },
+          {
+            type: 'usage',
+            usage: {
+              inputTokens: 10,
+              outputTokens: 15,
+              cacheReadTokens: 250,
+              reasoningTokens: 3,
+              totalTokens: 275,
+            },
+          },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ],
+      ],
+    })
+    harness.ctx.tools.register(defineContentToolFixture({
+      name: 'echo_tool',
+      description: 'Echo a value.',
+      parameters: {},
+      execute: () => Promise.resolve([{ type: 'text', text: 'ok' }]),
+    }))
+    let retried = false
+    harness.ctx.on('agent/request-error', async () => {
+      if (retried) return undefined
+      retried = true
+      return { kind: 'retry' as const }
+    })
+    const sessionId = await newSession(harness)
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'background' }], source: { kind: 'test' } }))
+    await agent.whenIdle()
+
+    await expect(harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'run' }] })).resolves.toEqual({
+      stopReason: 'end_turn',
+      usage: {
+        inputTokens: 680,
+        outputTokens: 40,
+        totalTokens: 720,
+        cachedReadTokens: 550,
+        thoughtTokens: 12,
+      },
+    })
+  })
+
+  it('omits prompt usage when no settled attempt reports usage and ignores unmetered attempts', async () => {
+    harness = await makeBridgeHarness({
+      script: [
+        [
+          { type: 'finish', reason: { kind: 'error', failure: { message: 'transient', code: 'PROVIDER_ERROR' } } },
+        ],
+        maxTokensResponse('cut'),
+      ],
+    })
+    let retried = false
+    harness.ctx.on('agent/request-error', async () => {
+      if (retried) return undefined
+      retried = true
+      return { kind: 'retry' as const }
+    })
+    const sessionId = await newSession(harness)
+
+    const result = await harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] })
+    expect(result).toEqual({ stopReason: 'max_tokens' })
+    expect('usage' in result).toBe(false)
+  })
+
+  it('omits prompt usage once any settled attempt reports invalid counts', async () => {
+    harness = await makeBridgeHarness({
+      script: [
+        [
+          { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } },
+          { type: 'finish', reason: { kind: 'error', failure: { message: 'transient', code: 'PROVIDER_ERROR' } } },
+        ],
+        [
+          ...toolCallResponse('echo-call', 'echo_tool', { value: 'hi' }).filter(
+            chunk => chunk.type !== 'usage' && chunk.type !== 'finish',
+          ),
+          { type: 'usage', usage: { inputTokens: -1, outputTokens: 5 } },
+          { type: 'finish', reason: { kind: 'tool-calls' } },
+        ],
+        [
+          { type: 'block-start', index: 0, blockType: 'text' },
+          { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } },
+          { type: 'usage', usage: { inputTokens: 12, outputTokens: 4, totalTokens: 16 } },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ],
+      ],
+    })
+    harness.ctx.tools.register(defineContentToolFixture({
+      name: 'echo_tool',
+      description: 'Echo a value.',
+      parameters: {},
+      execute: () => Promise.resolve([{ type: 'text', text: 'ok' }]),
+    }))
+    let retried = false
+    harness.ctx.on('agent/request-error', async () => {
+      if (retried) return undefined
+      retried = true
+      return { kind: 'retry' as const }
+    })
+    const sessionId = await newSession(harness)
+
+    const result = await harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] })
+    expect(result).toEqual({ stopReason: 'end_turn' })
+    expect('usage' in result).toBe(false)
+  })
+
+  it('omits prompt usage when an unmetered retry precedes a metered reply', async () => {
+    harness = await makeBridgeHarness({
+      script: [
+        [
+          { type: 'finish', reason: { kind: 'error', failure: { message: 'transient', code: 'PROVIDER_ERROR' } } },
+        ],
+        [
+          { type: 'block-start', index: 0, blockType: 'text' },
+          { type: 'block-end', index: 0, block: { type: 'text', text: 'recovered' } },
+          { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 20, totalTokens: 35 } },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ],
+      ],
+    })
+    let retried = false
+    harness.ctx.on('agent/request-error', async () => {
+      if (retried) return undefined
+      retried = true
+      return { kind: 'retry' as const }
+    })
+    const sessionId = await newSession(harness)
+
+    const result = await harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] })
+    expect(result).toEqual({ stopReason: 'end_turn' })
+    expect('usage' in result).toBe(false)
+  })
+
+  it('reports settled attempt usage when cancelled between model steps', async () => {
+    const toolStarted = Promise.withResolvers<undefined>()
+    const releaseTool = Promise.withResolvers<undefined>()
+    harness = await makeBridgeHarness({
+      script: [
+        [
+          ...toolCallResponse('wait-call', 'wait_tool', {}).filter(
+            chunk => chunk.type !== 'usage' && chunk.type !== 'finish',
+          ),
+          { type: 'usage', usage: { inputTokens: 8, outputTokens: 5, totalTokens: 13 } },
+          { type: 'finish', reason: { kind: 'tool-calls' } },
+        ],
+      ],
+    })
+    harness.ctx.tools.register(defineContentToolFixture({
+      name: 'wait_tool',
+      description: 'Wait until cancelled.',
+      parameters: {},
+      execute: async () => {
+        toolStarted.resolve(undefined)
+        await releaseTool.promise
+        return [{ type: 'text', text: 'done' }]
+      },
+    }))
+    const sessionId = await newSession(harness)
+
+    const prompt = harness.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] })
+    await toolStarted.promise
+    await harness.client.cancel({ sessionId })
+    releaseTool.resolve(undefined)
+    await expect(prompt).resolves.toEqual({
+      stopReason: 'cancelled',
+      usage: { inputTokens: 8, outputTokens: 5, totalTokens: 13 },
+    })
   })
 })

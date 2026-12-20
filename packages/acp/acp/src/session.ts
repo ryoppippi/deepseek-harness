@@ -13,10 +13,10 @@ import {
 } from '@agentclientprotocol/sdk'
 import type { Agent, AgentHandle, AgentOptions, AgentStatus } from '@deepseek-ai/dsh-agent'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, errorChain, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, errorChain, lastAssistantStreamChunk, type TokenUsage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { type Session, type SessionEvent, type SessionId, type TurnEndReason } from '@deepseek-ai/dsh-session'
 import { AcpContentError, admitAcpPrompt } from './content.ts'
-import { turnEndToStopReason } from './codec.ts'
+import { addPromptUsage, turnEndToStopReason, type AcpPromptUsage } from './codec.ts'
 import { mountAcpMcpServers } from './mcp.ts'
 import { AcpModelControl } from './model-control.ts'
 import { assistantUpdates, toolCallUpdate, toolResultUpdate } from './updates.ts'
@@ -49,12 +49,14 @@ export interface ResumeAcpSessionOptions extends AcpSessionBuildOptions {
 }
 
 interface InflightPrompt {
-  resolve: (reason: StopReason) => void
+  resolve: (response: PromptResponse) => void
   reject: (error: Error) => void
   messageId: string | undefined
   messageQueued: boolean
   turn: number | undefined
   endReason: TurnEndReason | undefined
+  usage: AcpPromptUsage | undefined
+  usageInvalid: boolean
   admissionDone: Promise<void>
   finishAdmission: () => void
   admissionController: AbortController
@@ -218,7 +220,9 @@ export class AcpSession {
    * @param params - standard ACP prompt request for this session.
    * @param imageEnabled - connection capability advertised at initialization.
    * @param requestSignal - JSON-RPC request cancellation signal.
-   * @returns the correlated standard stop reason after ordered updates drain.
+   * @returns the correlated standard stop reason after ordered updates drain,
+   *   plus aggregated `usage` when every settled root-turn attempt reports valid
+   *   token counts (including settled attempts before cancellation).
    */
   async prompt(
     params: PromptRequest,
@@ -227,7 +231,7 @@ export class AcpSession {
   ): Promise<PromptResponse> {
     this.assertActive()
     if (this.inflight !== undefined) throw invalidParams('a prompt is already in flight for this session')
-    const completion = Promise.withResolvers<StopReason>()
+    const completion = Promise.withResolvers<PromptResponse>()
     const admission = Promise.withResolvers<void>()
     const admissionController = new AbortController()
     const inflight: InflightPrompt = {
@@ -237,6 +241,8 @@ export class AcpSession {
       messageQueued: false,
       turn: undefined,
       endReason: undefined,
+      usage: undefined,
+      usageInvalid: false,
       admissionDone: admission.promise,
       finishAdmission: admission.resolve,
       admissionController,
@@ -289,7 +295,7 @@ export class AcpSession {
 
       if (inflight.admissionController.signal.aborted) {
         this.settleAfterQuiescence(inflight)
-        return { stopReason: await completion.promise }
+        return await completion.promise
       }
       if (admissionFailure !== undefined) {
         this.inflight = undefined
@@ -303,7 +309,7 @@ export class AcpSession {
       }
 
       this.settleAfterQuiescence(inflight)
-      return { stopReason: await completion.promise }
+      return await completion.promise
     } finally {
       requestSignal?.removeEventListener('abort', onRequestAbort)
     }
@@ -322,13 +328,18 @@ export class AcpSession {
    * @param event - committed durable event.
    */
   onSessionEvent(session: Session, event: SessionEvent): void {
-    if (event.type === 'turn/start' && this.inflight?.turn !== undefined) {
+    if (
+      event.type === 'turn/start'
+      && this.inflight?.turn !== undefined
+      && !this.inflight.admissionController.signal.aborted
+    ) {
       this.inflight.turn = event.data.turn
       this.inflight.endReason = undefined
     }
     try {
       if (event.type === 'assistant/message') {
         const inflight = this.inflight?.turn === event.data.turn ? this.inflight : undefined
+        if (inflight !== undefined) this.recordPromptUsage(inflight, event.data.usage)
         const previous = this.outputTail
         const delivery = previous.then(async () => {
           for (const update of await assistantUpdates(this.ctx, session, event)) {
@@ -340,6 +351,11 @@ export class AcpSession {
           if (inflight !== undefined) inflight.outputError ??= failure
           this.ctx.logger.warn(`acp: assistant output conversion failed: ${errorChain(error)}`)
         })
+      } else if (event.type === 'assistant/attempt') {
+        const inflight = this.inflight?.turn === event.data.turn ? this.inflight : undefined
+        if (inflight !== undefined) {
+          this.recordPromptUsage(inflight, lastAssistantStreamChunk(event.data.stream, 'usage')?.usage)
+        }
       } else if (event.type === 'tool/call') {
         const previous = this.outputTail
         this.outputTail = previous
@@ -460,6 +476,17 @@ export class AcpSession {
     if (this.closing !== undefined) throw invalidParams(`session is closing: ${this.agent.session.id}`)
   }
 
+  private recordPromptUsage(inflight: InflightPrompt, sample: TokenUsage | undefined): void {
+    if (inflight.usageInvalid) return
+    const next = sample === undefined ? undefined : addPromptUsage(inflight.usage, sample)
+    if (next === undefined) {
+      inflight.usage = undefined
+      inflight.usageInvalid = true
+    } else {
+      inflight.usage = next
+    }
+  }
+
   private cancelPrompt(detail: string): void {
     const inflight = this.inflight
     if (inflight === undefined) return
@@ -504,8 +531,15 @@ export class AcpSession {
       /* v8 ignore next -- this prompt owns the slot until this exact settlement clears it. */
       if (this.inflight !== inflight) return
       this.inflight = undefined
+      const finish = (stopReason: StopReason): void => {
+        inflight.resolve(
+          inflight.usage === undefined
+            ? { stopReason }
+            : { stopReason, usage: inflight.usage },
+        )
+      }
       if (inflight.admissionController.signal.aborted) {
-        inflight.resolve('cancelled')
+        finish('cancelled')
         return
       }
       if (inflight.outputError !== undefined) {
@@ -518,11 +552,11 @@ export class AcpSession {
       }
       const end = inflight.endReason
       if (end === undefined) {
-        inflight.resolve('cancelled')
+        finish('cancelled')
       } else if (end.kind === 'error') {
         inflight.reject(internalError(`turn failed: ${end.error.message}`))
       } else {
-        inflight.resolve(turnEndToStopReason(end))
+        finish(turnEndToStopReason(end))
       }
     })()
       /* v8 ignore start -- admissionDone only resolves; idle/output gates contain their own failures. */
